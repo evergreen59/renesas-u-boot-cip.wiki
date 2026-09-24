@@ -22,6 +22,8 @@
 | `950c2d11` | `configs:` 启用 fastboot（USB + UDP 双通道） |
 | `14ce4f36` | `board:` USER 按键长按 >500ms 自动进 `fastboot usb 0`（serial# 由 ethaddr 生成） |
 | `7d95a7b9` | `arm: dts:` 启用第二网口 eth1（alias + `eth1_pins` + `phy1@6` + `reset-gpios`=&P43 3） |
+| `47249923` | `usb: gadget:` rcar USBHS 驱动补 `ep->desc` 赋值（en/disable） |
+| `2df67fdc` | `usb: gadget:` fastboot `rx_bytes_expected()` 对 `ep->desc` 为空回退 `ep->maxpacket` |
 
 ## 功能要点
 
@@ -52,6 +54,28 @@ tools/fiptool/fiptool create --align 16 \
 # 烧录到 eMMC boot0 分区（seek=256 → 0x20000）
 dd if=fip.bin of=/dev/mmcblk0boot0 bs=512 seek=256; sync
 ```
+
+## 已修复的上游缺陷：fastboot 大文件下载崩溃
+
+RZ/G2L 的 USBHS gadget 驱动（`drivers/usb/gadget/rcar/mod_gadget.c`）过去不给 `usb_ep.desc` 赋值，而 fastboot 的 `rx_bytes_expected()` 会读它取 maxpacket。板端表现：
+
+```text
+"Synchronous Abort" handler, esr 0x96000010
+rx_bytes_expected() @ drivers/usb/gadget/f_fastboot.c:430
+  ldr x1, [x19, #56]   ; x1 = ep->desc == NULL
+  ldrb w2, [x1, #4]    ; Data Abort（访问地址 0x4）→ CPU 复位
+```
+
+因为编译器把该读取**下沉到尾部分支**，只在下载**剩余 ≤ 4KB** 时才执行 —— 也就是**每次 fastboot 下载的最后几 KB 必崩**（126MB sparse 镜像必现）。PC 端的 `Write to device failed in SendBuffer() (no link)` 是**结果**（板子先崩、USB 掉线），不是原因。
+
+修复（commit `47249923` + `2df67fdc`）：
+
+- `usbhsg_ep_enable()` 保存 `ep->desc = desc`，`usbhsg_ep_disable()` 清 `ep->desc = NULL`（与 ci_udc / pxa25x / dwc2 / atmel / fotg210 / max3420 等驱动惯例一致；rcar 驱动与 u-boot master 均缺失，属上游潜在缺陷）
+- `rx_bytes_expected()` 在 `ep->desc` 为空时回退 `ep->maxpacket`，两者皆无则返回剩余长度
+
+> **应急替代**：UMS（`ums 0 mmc 0`）不受影响（`f_mass_storage.c` 不读 `ep->desc`），PC 上 `dd` 写裸镜像即可。
+
+> **备注**：`fastboot flash 0:2` 的 `dev:part` 写法 U-Boot 是支持的（`part_get_info_by_dev_and_name_or_num()` → mmc 0 分区 2），与本次崩溃无关。
 
 ## Windows fastboot 驱动
 
